@@ -1,11 +1,10 @@
 // ==UserScript==
 // @name         LivePocket 自動申込
 // @namespace    uzura.livepocket.autoapply
-// @version      1.1.3
+// @version      1.1.4
 // @updateURL    https://raw.githubusercontent.com/stussy2313xxx-web/-BOT/main/LivePocket_auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/stussy2313xxx-web/-BOT/main/LivePocket_auto.user.js
 // @description  LivePocketの抽選ページを開いたら、枚数選択→確認→同意→申込まで自動で進める。申込済みはスキップ。¥0以外の有料受付は確認画面で停止。
-// @author       姉川
 // @match        https://livepocket.jp/*
 // @grant        GM.getValue
 // @grant        GM.setValue
@@ -15,7 +14,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.1.3';
+  var VERSION = '1.1.4';
   var CFG_KEY = 'lp_auto_cfg';        // {on:true, qty:'max'}
   var DONE_PREFIX = 'lp_done_';      // lp_done_<eventCode> = ISO日時
   var LOG_MAX = 200;
