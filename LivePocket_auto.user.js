@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LivePocket 自動申込
 // @namespace    uzura.livepocket.autoapply
-// @version      1.1.1
+// @version      1.1.2
 // @updateURL    https://raw.githubusercontent.com/stussy2313xxx-web/-BOT/main/LivePocket_auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/stussy2313xxx-web/-BOT/main/LivePocket_auto.user.js
 // @description  LivePocketの抽選ページを開いたら、枚数選択→確認→同意→申込まで自動で進める。申込済みはスキップ。¥0以外の有料受付は確認画面で停止。
@@ -15,7 +15,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.1.1';
+  var VERSION = '1.1.2';
   var CFG_KEY = 'lp_auto_cfg';        // {on:true, qty:'max'}
   var DONE_PREFIX = 'lp_done_';      // lp_done_<eventCode> = ISO日時
   var LOG_MAX = 200;
@@ -39,7 +39,7 @@
   function norm(s) { return (s || '').replace(/\s+/g, ' ').trim(); }
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
   function eventCode() {
-    var m = location.pathname.match(/^\/e\/([A-Za-z0-9]+)/);
+    var m = location.pathname.match(/^\/e\/([^/?#]+)/);
     return m ? m[1] : null;
   }
   function pageText() { return norm(document.body ? document.body.innerText : ''); }
@@ -93,6 +93,10 @@
       '<button id="lp-auto-copy" style="flex:1;padding:3px 6px;cursor:pointer;">ログをコピー</button>' +
       '<button id="lp-auto-clear" style="flex:1;padding:3px 6px;cursor:pointer;">ログ消去</button>' +
       '</div>' +
+      '<div style="display:flex;gap:6px;margin:4px 0;align-items:center;">' +
+      '<input id="lp-auto-prefer" type="text" placeholder="優先キーワード（例：ST38）" style="flex:1;padding:3px 6px;min-width:0;">' +
+      '<button id="lp-auto-prefer-save" style="padding:3px 8px;cursor:pointer;">保存</button>' +
+      '</div>' +
       '<pre id="lp-auto-log" style="max-height:120px;overflow:auto;background:#f6f6f6;' +
       'margin:4px 0 0;padding:4px;white-space:pre-wrap;word-break:break-all;"></pre>';
     document.body.appendChild(panel);
@@ -122,6 +126,14 @@
     });
     document.getElementById('lp-auto-clear').addEventListener('click', function () {
       logs = []; renderLog(); log('ログを消去しました');
+    });
+    var preferInput = document.getElementById('lp-auto-prefer');
+    loadCfg().then(function (c) { if (preferInput && c.prefer) preferInput.value = c.prefer; });
+    document.getElementById('lp-auto-prefer-save').addEventListener('click', async function () {
+      var cfg = await loadCfg();
+      cfg.prefer = (preferInput.value || '').trim();
+      await GM.setValue(CFG_KEY, JSON.stringify(cfg));
+      log(cfg.prefer ? ('優先キーワードを保存しました：' + cfg.prefer) : '優先キーワードを消去しました');
     });
     // ドラッグで移動
     var head = panel.firstElementChild;
@@ -217,7 +229,7 @@
       }
 
       // STEP 1: イベントページ → 受付へ
-      if (/^\/e\/[A-Za-z0-9]+\/?$/.test(path)) {
+      if (/^\/e\/[^/]+\/?$/.test(path)) {
         if (alreadyAppliedText()) {
           if (code) await markDone(code);
           setStatus('申込済みです');
@@ -271,25 +283,66 @@
       if (/\/receptions\/[^/]+\/tickets/.test(path)) {
         try { sessionStorage.setItem('lp_tickets_url', location.href); } catch (e) {}
         // 枚数セレクトはページ側の初期化が終わるまで disabled／選択肢0のみのことがあるため、最大10秒待つ
-        var sel = null, bestVal = -1, bestIdx = -1;
-        for (var tries = 0; tries < 14 && !sel; tries++) {
-          var sels = document.querySelectorAll('select');
-          for (var i = 0; i < sels.length; i++) {
-            if (sels[i].disabled) continue;
+        // 候補（1枚以上選べるセレクト）を全部集める。券種が複数ある受付でも、申し込むのは1券種だけ。
+        var cands = [];
+        for (var tries = 0; tries < 14 && !cands.length; tries++) {
+          var allSels = document.querySelectorAll('select');
+          for (var i = 0; i < allSels.length; i++) {
+            if (allSels[i].disabled) continue;
             var mx = -1, mi = -1;
-            for (var j = 0; j < sels[i].options.length; j++) {
-              var ov = parseInt(sels[i].options[j].value, 10);
+            for (var j = 0; j < allSels[i].options.length; j++) {
+              var ov = parseInt(allSels[i].options[j].value, 10);
               if (!isNaN(ov) && ov > mx) { mx = ov; mi = j; }
             }
-            if (mx > 0) { sel = sels[i]; bestVal = mx; bestIdx = mi; break; }
+            if (mx > 0) cands.push({ el: allSels[i], max: mx, idx: mi });
           }
-          if (!sel) await sleep(700);
+          if (!cands.length) await sleep(700);
         }
-        if (!sel) {
+        if (!cands.length) {
           setStatus('選べる枚数がありません');
           log('枚数のプルダウンに1枚以上の選択肢が現れませんでした。売り切れ/受付終了か、初期化待ちの可能性があります');
           return;
         }
+        // 優先キーワードがあれば、その語を含む一番小さい券種ブロックのセレクトを優先する
+        var chosen = cands[0];
+        if (cfg.prefer && cands.length > 1) {
+          var bestScore = null, bestCand = null;
+          for (var p = 0; p < cands.length; p++) {
+            var node = cands[p].el;
+            for (var up = 0; up < 8 && node; up++) {
+              node = node.parentElement;
+              if (!node) break;
+              var tx = norm(node.innerText || '');
+              if (tx.indexOf(cfg.prefer) !== -1) {
+                if (bestScore === null || tx.length < bestScore) { bestScore = tx.length; bestCand = cands[p]; }
+                break;
+              }
+            }
+          }
+          if (bestCand) { chosen = bestCand; log('優先キーワード「' + cfg.prefer + '」の券種を選びます'); }
+          else log('優先キーワード「' + cfg.prefer + '」に一致する券種が見つからないため、先頭の券種で申し込みます');
+        }
+        if (cands.length > 1) log('券種が' + cands.length + '種類あります。申し込むのは1券種のみです（他は0枚にします）');
+        // 選ばなかった券種は0枚に固定する（複数応募で無効になるのを防ぐ）
+        for (var z = 0; z < cands.length; z++) {
+          if (cands[z].el === chosen.el) continue;
+          var s0 = cands[z].el;
+          for (var zi = 0; zi < s0.options.length; zi++) {
+            if (parseInt(s0.options[zi].value, 10) === 0) { s0.selectedIndex = zi; break; }
+          }
+          s0.dispatchEvent(new Event('change', { bubbles: true }));
+          s0.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        // 選んだ券種名をログに出す
+        var hn = chosen.el, headTxt = '';
+        for (var hu = 0; hu < 8 && hn; hu++) {
+          hn = hn.parentElement;
+          if (!hn) break;
+          var h3 = hn.querySelector ? hn.querySelector('h3') : null;
+          if (h3) { headTxt = norm(h3.innerText); break; }
+        }
+        if (headTxt) log('券種：' + headTxt);
+        var sel = chosen.el, bestVal = chosen.max, bestIdx = chosen.idx;
         sel.selectedIndex = bestIdx;
         sel.dispatchEvent(new Event('change', { bubbles: true }));
         sel.dispatchEvent(new Event('input', { bubbles: true }));
