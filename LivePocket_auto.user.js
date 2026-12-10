@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LivePocket 自動申込
 // @namespace    uzura.livepocket.autoapply
-// @version      1.1.2
+// @version      1.1.3
 // @updateURL    https://raw.githubusercontent.com/stussy2313xxx-web/-BOT/main/LivePocket_auto.user.js
 // @downloadURL  https://raw.githubusercontent.com/stussy2313xxx-web/-BOT/main/LivePocket_auto.user.js
 // @description  LivePocketの抽選ページを開いたら、枚数選択→確認→同意→申込まで自動で進める。申込済みはスキップ。¥0以外の有料受付は確認画面で停止。
@@ -15,7 +15,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '1.1.2';
+  var VERSION = '1.1.3';
   var CFG_KEY = 'lp_auto_cfg';        // {on:true, qty:'max'}
   var DONE_PREFIX = 'lp_done_';      // lp_done_<eventCode> = ISO日時
   var LOG_MAX = 200;
@@ -180,10 +180,11 @@
   }
   function alreadyAppliedText() {
     var t = pageText();
-    return /申込済|申込み済|申込完了|申込み完了|申込が完了しました|申込みが完了しました/.test(t);
+    return /申込済|申込み済|申込が完了しました|申込みが完了しました|すでに申込|既に申込/.test(t);
   }
   function isCompletePage() {
-    return /\/purchase\/complete|\/complete/.test(location.pathname) || /申込が完了しました|申込みが完了しました|申込完了/.test(pageText());
+    if (/\/purchase\/complete|\/complete/.test(location.pathname)) return true;
+    return /申込が完了しました|申込みが完了しました|応募が完了しました|申込を受け付けました|ご応募ありがとうございました/.test(pageText());
   }
   // 確認画面の合計金額（¥0以外なら有料→停止）
   function totalYen() {
@@ -191,7 +192,8 @@
     for (var i = 0; i < els.length; i++) {
       var el = els[i];
       if (el.children.length === 0) continue;
-      var t = norm(el.innerText || '');
+      var t = norm(el.textContent || '');
+      if (!t || t.length > 300) continue;
       if (/合計/.test(t) && /¥|円/.test(t)) {
         var m = t.match(/¥\s*([\d,]+)/);
         if (m) return parseInt(m[1].replace(/,/g, ''), 10);
@@ -223,9 +225,17 @@
         return;
       }
       if (code && await isDone(code)) {
-        setStatus('申込済み（記録あり）');
-        log('このイベントは申込済みとして記録があります。スキップします');
-        return;
+        // イベントページが「受付中・未申込」を示している場合、記録の方が誤りなので消して進む
+        var staleDone = false;
+        if (/^\/e\/[^/]+\/?$/.test(path) && !alreadyAppliedText() &&
+            !!findClickable(['チケットを申込む', 'チケットを申し込む'])) staleDone = true;
+        if (!staleDone) {
+          setStatus('申込済み（記録あり）');
+          log('このイベントは申込済みとして記録があります。スキップします');
+          return;
+        }
+        try { await GM.deleteValue(DONE_PREFIX + code); } catch (e) {}
+        log('申込済み記録がありましたが、ページは受付中のため記録を消して申し込みます');
       }
 
       // STEP 1: イベントページ → 受付へ
@@ -369,75 +379,73 @@
 
       // STEP 3: 確認画面 /purchase/confirm
       if (/\/purchase\/confirm/.test(path)) {
-        // 仮予約が失効していたら、チケット選択へ戻って自動でやり直す
-        if (pageText().indexOf('確保したチケットが無効になりました') !== -1) {
-          setStatus('仮予約が失効していました。やり直します');
-          log('確保したチケットが無効になっていたため、チケット選択へ戻ります');
-          var backBtn = findClickable(['チケットを選び直す', '選び直す', '戻る']);
-          if (backBtn) { backBtn.click(); return; }
-          var savedTickets = null;
-          try { savedTickets = sessionStorage.getItem('lp_tickets_url'); } catch (e) {}
-          if (savedTickets) { location.href = savedTickets; return; }
-          history.back();
-          return;
-        }
-        var yen = totalYen();
-        if (yen !== null && yen > 0) {
-          setStatus('⚠️ 有料（¥' + yen.toLocaleString() + '）のため停止');
-          log('合計 ¥' + yen.toLocaleString() + ' の有料受付です。自動では申し込まず、確認画面で停止します');
-          return;
-        }
-        // 同意チェック
-        var boxes = document.querySelectorAll('input[type="checkbox"]');
-        var checked = 0;
-        for (var c = 0; c < boxes.length; c++) {
-          var cb = boxes[c];
-          if (cb.disabled) continue;
-          var label = '';
-          if (cb.id) { var lb = document.querySelector('label[for="' + cb.id + '"]'); if (lb) label = norm(lb.innerText); }
-          if (!label && cb.closest('label')) label = norm(cb.closest('label').innerText);
-          if (/同意|利用規約|注意事項|確認しました/.test(label) || boxes.length === 1) {
-            if (!cb.checked) { cb.click(); checked++; }
-          }
-        }
-        if (checked) log('同意チェックを入れました（' + checked + '件）');
-        await sleep(500);
-        // まだ未チェックの同意が残っていないか
-        var uncheckedAgree = false;
-        for (var d = 0; d < boxes.length; d++) {
-          var cb2 = boxes[d];
-          if (cb2.disabled || cb2.checked) continue;
-          var lb2 = '';
-          if (cb2.id) { var l2 = document.querySelector('label[for="' + cb2.id + '"]'); if (l2) lb2 = norm(l2.innerText); }
-          if (!lb2 && cb2.closest('label')) lb2 = norm(cb2.closest('label').innerText);
-          if (/同意|利用規約|注意事項/.test(lb2)) uncheckedAgree = true;
-        }
-        if (uncheckedAgree) {
-          setStatus('同意チェックが残っています');
-          log('同意チェックが残っているため停止します。手動でチェックしてから「今すぐ申込」を押してください');
-          return;
-        }
-        var submit = findClickable(['チケットを申込む', 'チケットを申し込む', '申込む', '申込を確定', '確定する', '購入する']);
-        if (!submit) {
-          setStatus('申込ボタンが見つかりません');
-          log('最終ボタンが見つかりません。手動で進めてください');
-          return;
-        }
-        setStatus('申込を確定します…');
-        log('最終ボタン「' + norm(submit.innerText || submit.value || '') + '」を押します');
-        submit.click();
-        // 完了画面への遷移を待って記録
-        for (var w = 0; w < 20; w++) {
-          await sleep(500);
-          if (isCompletePage()) {
-            if (code) await markDone(code);
-            setStatus('✅ 申込完了');
-            log('申込完了を確認しました' + (code ? '（' + code + '）' : ''));
+        // 描画や有効化が遅れることがあるため、最大約20秒ポーリングしながら進める
+        for (var s3 = 0; s3 < 28; s3++) {
+          // 仮予約が失効していたら、チケット選択へ戻って自動でやり直す
+          if (pageText().indexOf('確保したチケットが無効になりました') !== -1) {
+            setStatus('仮予約が失効していました。やり直します');
+            log('確保したチケットが無効になっていたため、チケット選択へ戻ります');
+            var backBtn = findClickable(['チケットを選び直す', '選び直す', '戻る']);
+            if (backBtn) { backBtn.click(); return; }
+            var savedTickets = null;
+            try { savedTickets = sessionStorage.getItem('lp_tickets_url'); } catch (e) {}
+            if (savedTickets) { location.href = savedTickets; return; }
+            history.back();
             return;
           }
+          var yen = totalYen();
+          if (yen !== null && yen > 0) {
+            setStatus('⚠️ 有料（¥' + yen.toLocaleString() + '）のため停止');
+            log('合計 ¥' + yen.toLocaleString() + ' の有料受付です。自動では申し込まず、確認画面で停止します');
+            return;
+          }
+          // 同意チェック（未チェックのものだけ入れる）
+          var boxes = document.querySelectorAll('input[type="checkbox"]');
+          var checkedNow = 0, agreeLeft = 0;
+          for (var c = 0; c < boxes.length; c++) {
+            var cb = boxes[c];
+            if (cb.disabled) continue;
+            var label = '';
+            if (cb.id) { var lb = document.querySelector('label[for="' + cb.id + '"]'); if (lb) label = norm(lb.innerText); }
+            if (!label && cb.closest('label')) label = norm(cb.closest('label').innerText);
+            if (!label) {
+              // label要素と紐付いていない場合は、親要素をたどって近くの文言を使う
+              var anc = cb;
+              for (var au = 0; au < 4 && anc; au++) {
+                anc = anc.parentElement;
+                if (!anc) break;
+                var at = norm(anc.innerText || '');
+                if (at && at.length <= 300) { label = at; if (/同意|利用規約|注意事項|確認しました/.test(at)) break; }
+              }
+            }
+            if (/同意|利用規約|注意事項|確認しました/.test(label) || boxes.length === 1) {
+              if (!cb.checked) { cb.click(); checkedNow++; }
+              if (!cb.checked) agreeLeft++;
+            }
+          }
+          if (checkedNow) log('同意チェックを入れました（' + checkedNow + '件）');
+          // 最終ボタン（同意が残っている間は押さない）
+          var fin = findClickable(['チケットを申込む', 'チケットを申し込む', '申込む', '申込を確定', '確定する', '購入する']);
+          if (fin && !fin.disabled && agreeLeft === 0) {
+            setStatus('申込ボタンを押します…');
+            log('最終ボタン「' + norm(fin.innerText || fin.value || '') + '」を押します');
+            fin.click();
+            // 画面遷移しない完了形式にも備えて、その場でも完了を確認する
+            for (var w3 = 0; w3 < 20; w3++) {
+              await sleep(500);
+              if (isCompletePage()) {
+                if (code) await markDone(code);
+                setStatus('✅ 申込完了');
+                log('申込完了を確認しました' + (code ? '（' + code + '）' : ''));
+                return;
+              }
+            }
+            return;
+          }
+          await sleep(700);
         }
-        setStatus('申込後の画面を確認してください');
-        log('申込ボタンを押しましたが完了画面の確認が取れませんでした。画面を確認してください');
+        setStatus('確認画面で止まりました');
+        log('同意チェックか最終ボタンの有効化が時間内に進みませんでした。手動で進めてください');
         return;
       }
 
@@ -454,7 +462,7 @@
   // ---------- 起動 ----------
   async function boot() {
     if (!document.body) return;
-    buildPanel();
+    try { buildPanel(); } catch (e) { try { console.log('[LP自動申込] panel error', e); } catch (e2) {} }
     var cfg = await loadCfg();
     toggleBtn.textContent = '自動申込：' + (cfg.on ? 'ON' : 'OFF');
     log('LivePocket 自動申込 v' + VERSION + ' を読み込みました');
